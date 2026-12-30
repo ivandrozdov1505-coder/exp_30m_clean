@@ -46,6 +46,38 @@ def _save_cfg(cfg: ModelConfig, path: Path) -> Path:
     return path
 
 
+def _run_train_subprocess(
+    cfg_path: Path,
+    train_json_path: Path,
+    seed: int,
+    run_dir: Path,
+    tokenizer_path: Path,
+    n_steps: int,
+    log_every: int,
+) -> dict:
+    """Run training in a fresh subprocess so 100% of GPU VRAM is freed before eval.py."""
+    done_path = run_dir / "DONE"
+    meta_path = run_dir / "train_meta.json"
+    if done_path.exists() and (run_dir / "model_last.npz").exists() and meta_path.exists():
+        print(f"[TRAIN] Skipping completed run {cfg_path.stem} seed={seed}", flush=True)
+        return json.loads(meta_path.read_text(encoding="utf-8"))
+
+    cmd = [
+        sys.executable,
+        "-u",
+        str(ROOT_DIR / "src" / "train.py"),
+        "--config_json", str(cfg_path),
+        "--train_json", str(train_json_path),
+        "--seed", str(seed),
+        "--run_dir", str(run_dir),
+        "--tokenizer", str(tokenizer_path),
+        "--n_steps", str(n_steps),
+        "--log_every", str(log_every),
+    ]
+    subprocess.run(cmd, check=True, cwd=str(ROOT_DIR))
+    return json.loads(meta_path.read_text(encoding="utf-8"))
+
+
 def _run_eval(cfg_path: Path, ckpt_path: Path, seed: int, out_csv: Path, tokenizer_path: Path) -> None:
     cmd = [
         sys.executable,
@@ -185,7 +217,8 @@ def main() -> None:
         c.dtype = args.dtype
 
     # Save locked runtime config snapshot
-    (cfgs_dir / "train_config_locked.json").write_text(json.dumps(tcfg.__dict__, indent=2), encoding="utf-8")
+    train_json_path = cfgs_dir / "train_config_locked.json"
+    train_json_path.write_text(json.dumps(tcfg.__dict__, indent=2), encoding="utf-8")
 
     # ---------------- Phase 1A ----------------
     if args.only_phase in ("1a", "all"):
@@ -194,7 +227,7 @@ def main() -> None:
             run_dir = ckpts_dir / f"{name}_s42"
             eval_done = run_dir / "EVAL_1A_DONE"
             t0 = time.perf_counter()
-            meta = train_one_run(cfg, tcfg, seed=42, run_dir=run_dir, tokenizer_path=tok_path, log_every=args.log_every)
+            meta = _run_train_subprocess(cfg_path, train_json_path, 42, run_dir, tok_path, tcfg.n_steps, args.log_every)
             _log(f"[PHASE1A/{name}/s42] [TRAIN_DONE] loss={meta['final_loss']:.4f} tok={meta['tokens_seen']} dt={meta['elapsed_s']:.1f}s")
             if not eval_done.exists():
                 _run_eval(cfg_path, run_dir / "model_last.npz", seed=42, out_csv=screening_csv, tokenizer_path=tok_path)
@@ -231,7 +264,7 @@ def main() -> None:
             for seed in (137, 2026):
                 run_dir = ckpts_dir / f"{name}_s{seed}"
                 eval_done = run_dir / "EVAL_1B_DONE"
-                meta = train_one_run(cfg, tcfg, seed=seed, run_dir=run_dir, tokenizer_path=tok_path, log_every=args.log_every)
+                meta = _run_train_subprocess(cfg_path, train_json_path, seed, run_dir, tok_path, tcfg.n_steps, args.log_every)
                 _log(f"[PHASE1B/{name}/s{seed}] [TRAIN_DONE] loss={meta['final_loss']:.4f} dt={meta['elapsed_s']:.1f}s")
                 if not eval_done.exists():
                     _run_eval(cfg_path, run_dir / "model_last.npz", seed=seed, out_csv=final_csv, tokenizer_path=tok_path)
@@ -242,7 +275,7 @@ def main() -> None:
             # If no strategy passed gate (winners == []), seed 42 can still run cleanly or reuse exp1_base_looplm
             run_dir = ckpts_dir / f"exp_final_s{seed}"
             eval_done = run_dir / "EVAL_1B_DONE"
-            meta = train_one_run(final_cfg, tcfg, seed=seed, run_dir=run_dir, tokenizer_path=tok_path, log_every=args.log_every)
+            meta = _run_train_subprocess(final_cfg_path, train_json_path, seed, run_dir, tok_path, tcfg.n_steps, args.log_every)
             _log(f"[PHASE1B/exp_final/s{seed}] [TRAIN_DONE] loss={meta['final_loss']:.4f} dt={meta['elapsed_s']:.1f}s")
             if not eval_done.exists():
                 _run_eval(final_cfg_path, run_dir / "model_last.npz", seed=seed, out_csv=final_csv, tokenizer_path=tok_path)

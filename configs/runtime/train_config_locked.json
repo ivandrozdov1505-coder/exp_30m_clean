@@ -1,0 +1,24 @@
+{
+  "seq_len": 256,
+  "micro_batch_size": 8,
+  "grad_accum_steps": 4,
+  "learning_rate_muon": 0.02,
+  "learning_rate_adam": 0.0003,
+  "weight_decay": 0.01,
+  "warmup_frac": 0.05,
+  "grad_clip_norm": 1.0,
+  "context_loss_weight": 0.1,
+  "answer_loss_weight": 1.0,
+  "n_steps": 800,
+  "eval_every": 500,
+  "ckpt_every": 200,
+  "unsolvable_prob": 0.18,
+  "seeds_phase1a": [
+    42
+  ],
+  "seeds_phase1b": [
+    42,
+    137,
+    2026
+  ]
+}

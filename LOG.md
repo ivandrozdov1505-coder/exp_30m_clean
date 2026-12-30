@@ -6,3 +6,39 @@
 - `[2026-12-30T12:29:00+03:00] [PHASE0/ENV/-] [BLOCKED_DEPS]` — Обнаружено железо: `NVIDIA GeForce RTX 2060` (6144 MiB VRAM, ~5.4 GiB свободно, CUDA UMD 13.5, Driver 620.85.02), CPU 16 ядер, RAM 15 GiB (11 GiB свободно), диск `/dev/sdb2` 102 GiB свободно. TPU не обнаружен, внешнее облачное хранилище чекпоинтов не настроено. Системный Python: `3.14.10` (`pip`/`uv`/`conda` отсутствуют в PATH). Пакеты `jax`, `flax`, `optax`, `tokenizers`, `scipy`, `orbax` не установлены — требуется установка изолированного окружения перед стартом Фазы 1.
 - `[2026-12-30T12:45:00+03:00] [PHASE0/COLAB/-] [CONNECTED]` — `TPU v5e-1` не выделился (HTTP 503 на `CreateAssignment`). Подключён **`Tesla T4`** (15.0 GB VRAM, 12.7 GB RAM, 112.6 GB диск, `jax 0.11.1 [CudaDevice(id=0)]`). Доступное окно сессии по панели Colab: ~4 ч. 20 мин. (с учётом запаса запланируем `N_STEPS` под ~3.0–3.5 ч. на все 14 прогонов + eval).
 - `[2026-12-30T12:49:00+03:00] [PHASE0/FREEZE/-] [DONE]` — Все 7 конфигов прошли локальный smoke-test (`exp0a`, `exp0b`, `exp1..5`), `exp1` и `exp5` прошли dry-run `eval.py`. Файл `exp_30m_clean/eval.py` заморожен (`chmod 444`), `sha256sum = c5163936e256b44ff23662d5f3bd1db7558c4dcde91feae628538e7f2cabd899`, проверка `eval_checksum.sha256` -> `ЦЕЛ`.
+- `[2026-12-30T13:17:00+03:00] [PHASE0/BENCH/-] [LOCKED]` — Реальный замер на RTX 2060 (`float16`, `seq_len=256`, eff_bs=32): `mb=4x8` дал `exp0a=1.32 step/s`, `exp0b=0.77 step/s (2383MB)`, `exp1=0.80 step/s (2383MB)`, `exp4=0.61 step/s (2383MB)`; `mb=8x4` ускорил на +23%: `exp0b=0.88 step/s (3078MB)`, `exp1=0.98 step/s (3078MB)`. Зафиксирован единый **`N_STEPS = 800`** (`6.55M` tok/run, оценка ~3.3 ч. на все 14 прогонов + полные evals, `ckpt_every=200`).
+- `2026-12-30T13:16:55+03:00` [STAGE1/CHECKSUM/-] [OK] exp_30m_clean/eval.py: ЦЕЛ
+- `2026-12-30T13:24:49+03:00` [PHASE1A/exp0a_dense_30m/s42] [TRAIN_DONE] loss=0.6206 tok=6553600 dt=471.2s
+- `2026-12-30T13:25:09+03:00` [PHASE1A/exp0a_dense_30m/s42] [EVAL_DONE] total_wall=494.0s
+- `2026-12-30T13:39:51+03:00` [PHASE1A/exp0b_dense_match/s42] [TRAIN_DONE] loss=0.6539 tok=6553600 dt=881.1s
+- `[2026-12-30T13:40:30+03:00] [PHASE1A/exp0b_dense_match/s42] [OOM_FIXED]` — `eval.py` subprocess упал с OOM (`RESOURCE_EXHAUSTED`), т.к. родительский процесс `run_stage1.py` удерживал веса+оптимизатор `exp0b` (~3.1 GB) в VRAM. Решение: вынес запуск `src/train.py` в отдельный subprocess внутри `run_stage1.py`, чтобы 100% VRAM освобождалось перед `eval.py` и перед следующей моделью. `exp0a` (DONE+EVAL) и `exp0b` (DONE) сохранены без потерь; `eval.py` не изменялся. Перезапускаю очередь.
+- `2026-12-30T13:40:56+03:00` [STAGE1/CHECKSUM/-] [OK] exp_30m_clean/eval.py: ЦЕЛ
+- `2026-12-30T13:40:56+03:00` [PHASE1A/exp0a_dense_30m/s42] [TRAIN_DONE] loss=0.6206 tok=6553600 dt=471.2s
+- `2026-12-30T13:40:56+03:00` [PHASE1A/exp0b_dense_match/s42] [TRAIN_DONE] loss=0.6539 tok=6553600 dt=881.1s
+- `2026-12-30T13:41:20+03:00` [PHASE1A/exp0b_dense_match/s42] [EVAL_DONE] total_wall=23.8s
+- `2026-12-30T13:54:39+03:00` [PHASE1A/exp1_base_looplm/s42] [TRAIN_DONE] loss=0.7225 tok=6553600 dt=797.1s
+- `2026-12-30T13:56:58+03:00` [PHASE1A/exp1_base_looplm/s42] [EVAL_DONE] total_wall=938.1s
+- `2026-12-30T14:10:36+03:00` [PHASE1A/exp2_input_inj/s42] [TRAIN_DONE] loss=0.6394 tok=6553600 dt=815.9s
+- `2026-12-30T14:12:27+03:00` [PHASE1A/exp2_input_inj/s42] [EVAL_DONE] total_wall=928.9s
+- `2026-12-30T14:27:42+03:00` [PHASE1A/exp3_two_loop/s42] [TRAIN_DONE] loss=0.7183 tok=6553600 dt=912.2s
+- `2026-12-30T14:30:07+03:00` [PHASE1A/exp3_two_loop/s42] [EVAL_DONE] total_wall=1060.2s
+- `2026-12-30T14:47:51+03:00` [PHASE1A/exp4_halting/s42] [TRAIN_DONE] loss=0.7125 tok=6553600 dt=1059.0s
+- `2026-12-30T14:51:31+03:00` [PHASE1A/exp4_halting/s42] [EVAL_DONE] total_wall=1284.2s
+- `2026-12-30T15:05:37+03:00` [PHASE1A/exp5_noise/s42] [TRAIN_DONE] loss=0.7136 tok=6553600 dt=840.6s
+- `2026-12-30T15:11:04+03:00` [PHASE1A/exp5_noise/s42] [EVAL_DONE] total_wall=1172.7s
+- `2026-12-30T15:11:04+03:00` [PHASE1A/GATE/-] [BASE] Exp 1 L=4 BF16 OOD=30.62% needle=20.00% | Q4 OOD=30.62%
+- `2026-12-30T15:11:04+03:00` [PHASE1A/GATE/exp2_input_inj] [PASS] OOD=33.12% (d=+2.50pp) Q4=31.88% (q4_drop=1.25pp, vs_b1_q4=+1.25pp) T=0.0
+- `2026-12-30T15:11:04+03:00` [PHASE1A/GATE/exp3_two_loop] [DROP] OOD=30.00% (d=-0.62pp) Q4=30.62% (q4_drop=-0.62pp, vs_b1_q4=+0.00pp) T=0.0
+- `2026-12-30T15:11:04+03:00` [PHASE1A/GATE/exp4_halting] [DROP] OOD=30.00% (d=-0.62pp) Q4=31.87% (q4_drop=-1.87pp, vs_b1_q4=+1.25pp) T=0.0
+- `2026-12-30T15:11:04+03:00` [PHASE1A/GATE/exp5_noise] [DROP] OOD=28.12% (d=-2.50pp) Q4=28.75% (q4_drop=-0.62pp, vs_b1_q4=-1.88pp) T=0.0
+- `2026-12-30T15:11:04+03:00` [PHASE1B/FINAL/-] [ASSEMBLED] winners=['use_input_inj']
+- `2026-12-30T15:19:01+03:00` [PHASE1B/exp0a_dense_30m/s137] [TRAIN_DONE] loss=0.6579 dt=472.1s
+- `2026-12-30T15:27:11+03:00` [PHASE1B/exp0a_dense_30m/s2026] [TRAIN_DONE] loss=0.6284 dt=467.9s
+- `2026-12-30T15:41:29+03:00` [PHASE1B/exp0b_dense_match/s137] [TRAIN_DONE] loss=0.6408 dt=836.3s
+- `2026-12-30T15:56:05+03:00` [PHASE1B/exp0b_dense_match/s2026] [TRAIN_DONE] loss=0.6452 dt=848.5s
+- `2026-12-30T16:09:15+03:00` [PHASE1B/exp_final/s42] [TRAIN_DONE] loss=0.6185 dt=765.9s
+- `2026-12-30T16:24:08+03:00` [PHASE1B/exp_final/s137] [TRAIN_DONE] loss=0.6313 dt=764.5s
+- `2026-12-30T16:38:13+03:00` [PHASE1B/exp_final/s2026] [TRAIN_DONE] loss=0.6364 dt=735.0s
+- `2026-12-30T16:40:15+03:00` [STAGE1/DONE/-] [CHECKSUM_OK] exp_30m_clean/eval.py: ЦЕЛ
+- `[2026-12-30T16:49:30+03:00] [POSTTRAIN/exp_final_s2026/-] [DONE]` — Изолированный посттренинг завершён (`results/posttrain_s2026.csv`): SFT (250 шагов, `loss=0.4805`, `203.4s`) -> `L=4` FP16 ID `35.6%` / Q4 OOD **`35.6%`**; Outcome-only RLVR/GRPO (120 шагов, `40` updates, `54.2s`) -> `L=4` FP16 ID **`41.25%`** / Q4 ID **`42.50%`** / `needle` OOD **`37.5%`** / `unsolv=100.0%` / `injR=100.0%`.
+- `[2026-12-30T16:50:00+03:00] [PUBLISH/ALL/-] [DONE]` — `eval_checksum.sha256` -> `ЦЕЛ`. Собраны 3-язычные `README` и `REPORT` (EN, RU, ZH). Вердикт Этапа 1: **`NO-GO`** (требуется дообучение сверх 800 шагов и стабилизация `L=8`/`injR` до 200M).
