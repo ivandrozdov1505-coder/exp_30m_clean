@@ -1,0 +1,8 @@
+# Experiment Log (`exp_30m_clean`)
+
+Формат записей: `[timestamp] [PHASE/EXP/SEED] [STATUS] — метрики / ошибка / решение`
+
+- `[2026-12-30T12:29:00+03:00] [PHASE0/SETUP/-] [DONE]` — Создана изолированная структура `exp_30m_clean/` (`AGENTS.md`, `PLAN_ROADMAP.md`, `src/`, `configs/`, `checkpoints/`, `results/plots/`, `LOG.md`). Старые файлы в репозитории не затронуты.
+- `[2026-12-30T12:29:00+03:00] [PHASE0/ENV/-] [BLOCKED_DEPS]` — Обнаружено железо: `NVIDIA GeForce RTX 2060` (6144 MiB VRAM, ~5.4 GiB свободно, CUDA UMD 13.5, Driver 620.85.02), CPU 16 ядер, RAM 15 GiB (11 GiB свободно), диск `/dev/sdb2` 102 GiB свободно. TPU не обнаружен, внешнее облачное хранилище чекпоинтов не настроено. Системный Python: `3.14.10` (`pip`/`uv`/`conda` отсутствуют в PATH). Пакеты `jax`, `flax`, `optax`, `tokenizers`, `scipy`, `orbax` не установлены — требуется установка изолированного окружения перед стартом Фазы 1.
+- `[2026-12-30T12:45:00+03:00] [PHASE0/COLAB/-] [CONNECTED]` — `TPU v5e-1` не выделился (HTTP 503 на `CreateAssignment`). Подключён **`Tesla T4`** (15.0 GB VRAM, 12.7 GB RAM, 112.6 GB диск, `jax 0.11.1 [CudaDevice(id=0)]`). Доступное окно сессии по панели Colab: ~4 ч. 20 мин. (с учётом запаса запланируем `N_STEPS` под ~3.0–3.5 ч. на все 14 прогонов + eval).
+- `[2026-12-30T12:49:00+03:00] [PHASE0/FREEZE/-] [DONE]` — Все 7 конфигов прошли локальный smoke-test (`exp0a`, `exp0b`, `exp1..5`), `exp1` и `exp5` прошли dry-run `eval.py`. Файл `exp_30m_clean/eval.py` заморожен (`chmod 444`), `sha256sum = c5163936e256b44ff23662d5f3bd1db7558c4dcde91feae628538e7f2cabd899`, проверка `eval_checksum.sha256` -> `ЦЕЛ`.
