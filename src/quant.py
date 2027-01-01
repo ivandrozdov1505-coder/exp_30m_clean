@@ -30,6 +30,9 @@ import numpy as np
 from flax import nnx
 
 _FP32_PRESERVED_TOKENS = ("norm", "ln", "bias", "halt")
+# Use the smallest positive FP16 value. 1e-8 underflows to zero
+# when converted to float16, which used to create NaNs on constant groups.
+_FP16_SCALE_FLOOR = np.float32(np.finfo(np.float16).smallest_subnormal)
 
 
 @dataclass
@@ -90,7 +93,11 @@ def quantize_tensor_w4a16(
         raise ValueError(f"Expected 2D weight tensor, got shape {w.shape}")
     if axis not in (0, 1):
         raise ValueError(f"axis must be 0 or 1, got {axis}")
+    if not isinstance(group_size, (int, np.integer)) or group_size < 1:
+        raise ValueError(f"group_size must be >= 1, got {group_size}")
 
+    if not w.size or not np.isfinite(w).all() or np.max(np.abs(w)) > np.finfo(np.float16).max:
+        raise ValueError("W4A16 needs nonempty finite weights representable in FP16")
     orig_shape = (int(w.shape[0]), int(w.shape[1]))
     # Move grouped axis to axis 0 -> shape (K, N)
     w_kn = w if axis == 0 else w.T
@@ -105,22 +112,32 @@ def quantize_tensor_w4a16(
     # Reshape to (n_groups, group_size, N)
     w_g = w_kn.reshape(n_groups, group_size, n)
 
+    valid_rows = np.arange(k_pad, dtype=np.int32).reshape(n_groups, group_size, 1) < k
+
     if symmetric:
-        max_abs = np.max(np.abs(w_g), axis=1)  # (n_groups, N)
-        scales_f16 = np.maximum(max_abs / 7.0, 1e-8).astype(np.float16)
+        # Ignore synthetic padding when computing the range.  Including zero
+        # padding widens the last group's range for one-sided weights.
+        max_abs = np.max(np.where(valid_rows, np.abs(w_g), 0.0), axis=1)  # (G, N)
+        scales_f16 = np.maximum(max_abs / 7.0, _FP16_SCALE_FLOOR).astype(np.float16)
         scales_f32 = scales_f16.astype(np.float32)[:, None, :]
-        q_signed = np.clip(np.round(w_g / scales_f32), -8, 7).astype(np.int8)
+        w_for_quant = np.where(valid_rows, w_g, 0.0)
+        q_signed = np.clip(np.round(w_for_quant / scales_f32), -8, 7).astype(np.int8)
         nibbles = (q_signed + 8).astype(np.uint8)
         zeros_f16 = None
     else:
-        w_min = np.min(w_g, axis=1)  # (n_groups, N)
-        w_max = np.max(w_g, axis=1)  # (n_groups, N)
+        w_min = np.min(np.where(valid_rows, w_g, np.inf), axis=1)  # (G, N)
+        w_max = np.max(np.where(valid_rows, w_g, -np.inf), axis=1)  # (G, N)
         zeros_f16 = w_min.astype(np.float16)
         zeros_f32 = zeros_f16.astype(np.float32)
         span = np.maximum(w_max - zeros_f32, 0.0)
-        scales_f16 = np.maximum(span / 15.0, 1e-8).astype(np.float16)
+        scales_f16 = np.maximum(span / 15.0, _FP16_SCALE_FLOOR).astype(np.float16)
         scales_f32 = scales_f16.astype(np.float32)[:, None, :]
-        nibbles = np.clip(np.round((w_g - zeros_f32[:, None, :]) / scales_f32), 0, 15).astype(np.uint8)
+        # Map synthetic rows to the group's minimum. They are trimmed after
+        # dequantization and therefore cannot affect the reconstructed tensor.
+        w_for_quant = np.where(valid_rows, w_g, zeros_f32[:, None, :])
+        nibbles = np.clip(
+            np.round((w_for_quant - zeros_f32[:, None, :]) / scales_f32), 0, 15
+        ).astype(np.uint8)
 
     packed_bytes = pack_int4(nibbles)
     packed_obj = PackedGroupW4(
@@ -281,6 +298,12 @@ def quantize_model_w4a16(
         "fp32_mb": fp32_bytes / mb,
         "bf16_bytes": bf16_bytes,
         "bf16_mb": bf16_bytes / mb,
+        # The evaluator currently unpacks/dequantizes into ordinary FP32 model
+        # arrays. This is a faithful weight-rounding simulation, not a packed
+        # INT4 runtime kernel, so report the actual in-memory representation too.
+        "runtime": "dequantized_fp32_simulation",
+        "runtime_dequantized_bytes": total_params * 4,
+        "runtime_dequantized_mb": (total_params * 4) / mb,
         "compression_ratio_vs_fp32": fp32_bytes / max(packed_bytes, 1),
         "compression_ratio_vs_bf16": bf16_bytes / max(packed_bytes, 1),
         "effective_bits_per_param": 8.0 * packed_bytes / max(total_params, 1),
