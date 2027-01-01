@@ -46,6 +46,39 @@ class ModelConfig:
     use_remat: bool = True
     dtype: str = "bfloat16"  # Overridden at runtime only if hardware requires it
 
+    def __post_init__(self) -> None:
+        if self.arch not in {"dense", "looplm"}:
+            raise ValueError(f"arch must be 'dense' or 'looplm', got {self.arch!r}")
+        for name in ("vocab_size", "d_model", "n_heads", "n_kv_heads", "head_dim", "mlp_dim"):
+            if int(getattr(self, name)) < 1:
+                raise ValueError(f"{name} must be >= 1")
+        if self.n_heads % self.n_kv_heads != 0:
+            raise ValueError("n_heads must be divisible by n_kv_heads")
+        if self.head_dim % 2 != 0:
+            raise ValueError("head_dim must be even for RoPE")
+        if self.arch == "dense" and self.n_layers < 1:
+            raise ValueError("dense models need at least one layer")
+        if self.arch == "looplm":
+            for name in ("n_prelude", "n_core", "n_coda"):
+                if int(getattr(self, name)) < 0:
+                    raise ValueError(f"{name} must be >= 0")
+            if self.n_core < 1:
+                raise ValueError("looplm needs a nonempty recurrent core")
+            if self.n_loops_train < 0:
+                raise ValueError("n_loops_train must be >= 0")
+        if self.rope_theta <= 0.0:
+            raise ValueError("rope_theta must be > 0")
+        if self.norm_eps <= 0.0:
+            raise ValueError("norm_eps must be > 0")
+        if not (0.0 < self.halting_prior_lambda < 1.0):
+            raise ValueError("halting_prior_lambda must be strictly between 0 and 1")
+        if self.halting_kl_weight < 0.0:
+            raise ValueError("halting_kl_weight must be >= 0")
+        if self.noise_sigma_max < 0.0 or self.noise_train_temp < 0.0:
+            raise ValueError("noise_sigma_max and noise_train_temp must be >= 0")
+        if self.res_scale_lambda_init < 0.0:
+            raise ValueError("res_scale_lambda_init must be >= 0")
+
     def to_dict(self) -> Dict:
         return asdict(self)
 
@@ -68,6 +101,21 @@ class TrainConfig:
     unsolvable_prob: float = 0.18
     seeds_phase1a: List[int] = field(default_factory=lambda: [42])
     seeds_phase1b: List[int] = field(default_factory=lambda: [42, 137, 2026])
+
+    def __post_init__(self) -> None:
+        for name in ("seq_len", "micro_batch_size", "grad_accum_steps", "n_steps", "eval_every", "ckpt_every"):
+            if int(getattr(self, name)) < 1:
+                raise ValueError(f"{name} must be >= 1")
+        if self.learning_rate_muon <= 0.0 or self.learning_rate_adam <= 0.0:
+            raise ValueError("learning rates must be > 0")
+        if self.weight_decay < 0.0 or self.grad_clip_norm <= 0.0:
+            raise ValueError("weight_decay must be >= 0 and grad_clip_norm must be > 0")
+        if self.warmup_frac < 0.0 or self.warmup_frac > 1.0:
+            raise ValueError("warmup_frac must be in [0, 1]")
+        if self.context_loss_weight < 0.0 or self.answer_loss_weight <= 0.0:
+            raise ValueError("context_loss_weight must be >= 0 and answer_loss_weight must be > 0")
+        if self.unsolvable_prob < 0.0 or self.unsolvable_prob > 1.0:
+            raise ValueError("unsolvable_prob must be in [0, 1]")
 
 
 def get_phase1a_configs() -> Dict[str, ModelConfig]:
