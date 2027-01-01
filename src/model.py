@@ -11,7 +11,7 @@ with strictly isolated strategy flags:
   - use_noise     : Switchable feedback noise bottleneck (O -> [] -> O) with
                     sigma(T) = sigma_max * min(T, 1.5). NO disable_at_eval!
 
-Compatible with modern Flax 0.12.x NNX & JAX 0.12.x.
+Compatible with modern Flax 0.12.x NNX & JAX 0.11.1.
 """
 
 from __future__ import annotations
@@ -177,7 +177,13 @@ class Attention(nnx.Module):
         scores = jnp.where(causal_mask[None, None, :, :], scores, jnp.array(-1e9, dtype=jnp.float32))
         probs = jax.nn.softmax(scores, axis=-1).astype(x.dtype)
 
-        out = jnp.einsum("bhst,bhtd->bhsd", probs, v)
+        # Request FP32 accumulation explicitly, including on mixed-precision runs.
+        out = jnp.einsum(
+            "bhst,bhtd->bhsd",
+            probs,
+            v,
+            preferred_element_type=jnp.float32,
+        ).astype(x.dtype)
         out = jnp.transpose(out, (0, 2, 1, 3)).reshape(bsz, seq_len, self.n_heads * self.head_dim)
         return self.w_o(out)
 
@@ -480,7 +486,12 @@ class CausalLM(nnx.Module):
                 for _ in range(cfg.n_layers)
             ])
         elif self.arch == "looplm":
-            n_effective = cfg.n_prelude + cfg.n_core * max(cfg.n_loops_train, 1) + cfg.n_coda
+            # Count the longest residual path. Halting readouts branch off
+            # the recurrent state, so their codas do not feed subsequent steps.
+            train_loops = cfg.n_loops_train
+            n_effective = cfg.n_prelude + cfg.n_core * train_loops + cfg.n_coda
+            if self.use_two_loop:
+                n_effective += cfg.n_prelude * (train_loops // 2)
             resid_scale = 1.0 / math.sqrt(2.0 * max(n_effective, 1))
 
             def _make_stack(n: int) -> BlockStack:
@@ -574,6 +585,7 @@ class CausalLM(nnx.Module):
         noise_key: Optional[jax.Array] = None,
         return_aux: bool = False,
         return_all_steps: bool = False,
+        output_positions: Optional[jax.Array] = None,
     ) -> jax.Array | Tuple[jax.Array, Dict[str, Any]]:
         """Forward pass for both Dense and LoopLM.
 
@@ -583,11 +595,23 @@ class CausalLM(nnx.Module):
             temperature: Noise temperature T for use_noise (sigma = sigma_max * min(T, 1.5)).
                          Active at BOTH train and eval (no disable_at_eval).
             noise_key: PRNG key for use_noise when temperature > 0.
+            output_positions: Optional (B,) tail indices for decoding. Projects only
+                              those hidden states, returning (B, 1, V).
             return_aux: If True, returns (logits, aux_dict).
             return_all_steps: If True and use_halting=True with n_loops > 0, includes
                               `logits_per_step` of shape (L, B, S, V) in aux_dict.
         """
         bsz, seq_len = input_ids.shape
+        if output_positions is not None and (output_positions.shape != (bsz,) or return_all_steps):
+            raise ValueError("output_positions needs one index per row and inference mode")
+
+        def select(h):
+            if output_positions is None:
+                return h
+            return h[jnp.arange(bsz), output_positions][:, None, ...]
+
+        if seq_len < 1:
+            raise ValueError("input_ids must have a non-empty sequence dimension")
         cos, sin = compute_rope_freqs(seq_len, self.cfg.head_dim, theta=self.rope_theta)
         x = self.embed(input_ids).astype(self.compute_dtype)
 
@@ -603,7 +627,7 @@ class CausalLM(nnx.Module):
         if self.arch == "dense":
             aux["n_loops"] = 1
             x = self._run_stack(self.layers, x, cos, sin, res_scale=None)
-            logits = self._project_logits(x)
+            logits = self._project_logits(select(x))
             return (logits, aux) if return_aux else logits
 
         # LoopLM: I_4 -> R_8^L -> O_4
@@ -612,6 +636,15 @@ class CausalLM(nnx.Module):
             raise ValueError(f"n_loops must be >= 0, got {L}")
         aux["n_loops"] = L
 
+        # A traced non-zero temperature cannot be inspected with float(). Fail
+        # early instead of silently turning off noise inside jax.jit when the
+        # caller forgot the PRNG key.
+        if L and self.use_noise and noise_key is None and isinstance(temperature, jax.core.Tracer):
+            raise ValueError(
+                "noise_key is required for use_noise when temperature is traced; "
+                "pass a key even for a deterministic T=0 call"
+            )
+
         # Prelude (I_4)
         v = self._run_stack(self.prelude, x, cos, sin, res_scale=None)
         z = v
@@ -619,9 +652,9 @@ class CausalLM(nnx.Module):
         if L == 0:
             # L=0 skips R_8 entirely and runs I_4 -> O_4
             out = self._run_stack(self.coda, z, cos, sin, res_scale=None)
-            logits = self._project_logits(out)
+            logits = self._project_logits(select(out))
             if self.use_halting:
-                aux["expected_steps"] = jnp.array(0.0, dtype=jnp.float32)
+                aux["expected_steps"] = jnp.zeros((bsz, seq_len), dtype=jnp.float32)
             return (logits, aux) if return_aux else logits
 
         # Depth-aware residual scaling eps = lam / (n_core * sqrt(max(L, 1))) ONLY for use_input_inj
@@ -631,7 +664,10 @@ class CausalLM(nnx.Module):
             core_res_scale = (self.res_scale_lambda[...] / denom).astype(self.compute_dtype)
 
         halt_lambdas: List[jax.Array] = []
+        halting_probs_list: List[jax.Array] = []
         step_logits_list: List[jax.Array] = []
+        weighted_logits_accum: Optional[jax.Array] = None
+        survival = jnp.ones((bsz, seq_len), dtype=jnp.float32)
         sigma_val = jnp.array(0.0, dtype=jnp.float32)
 
         for t in range(L):
@@ -650,47 +686,59 @@ class CausalLM(nnx.Module):
             z = self._run_stack(self.core, z, cos, sin, res_scale=core_res_scale)
 
             if self.use_halting:
-                lam_t = self.halting_head(z)  # (B, S) FP32
-                halt_lambdas.append(lam_t)
                 step_out = self._run_stack(self.coda, z, cos, sin, res_scale=None)
-                step_logits_list.append(self._project_logits(step_out))
+                step_logits = self._project_logits(select(step_out))
+
+                # The last loop is the mandatory exit. There is no useful
+                # learned probability after the final available output, so do
+                # not evaluate the halting head there.
+                if t < L - 1:
+                    lam_t = self.halting_head(z)  # (B, S) FP32
+                    p_t = survival * lam_t
+                    survival = survival * (1.0 - lam_t)
+                else:
+                    lam_t = jnp.ones_like(survival)
+                    p_t = survival
+
+                halt_lambdas.append(lam_t)
+                halting_probs_list.append(p_t)
+                if return_all_steps:
+                    step_logits_list.append(step_logits)
+                else:
+                    step_logits_f32 = step_logits.astype(jnp.float32)
+                    weighted = select(p_t)[..., None] * step_logits_f32
+                    weighted_logits_accum = (
+                        weighted if weighted_logits_accum is None
+                        else weighted_logits_accum + weighted
+                    )
 
         aux["sigma"] = sigma_val
 
         if self.use_halting:
-            # Build cumulative exit distribution p_t across t = 0..L-1
             lambdas = jnp.stack(halt_lambdas, axis=0)  # (L, B, S) FP32
-            probs_list: List[jax.Array] = []
-            survival = jnp.ones((bsz, seq_len), dtype=jnp.float32)
-            for t in range(L):
-                if t < L - 1:
-                    p_t = survival * lambdas[t]
-                    survival = survival * (1.0 - lambdas[t])
-                else:
-                    # Final step absorbs all remaining probability mass so sum_t p_t == 1
-                    p_t = survival
-                probs_list.append(p_t)
-
-            halting_probs = jnp.stack(probs_list, axis=0)  # (L, B, S) FP32
+            halting_probs = jnp.stack(halting_probs_list, axis=0)  # (L, B, S) FP32
             step_indices = jnp.arange(1, L + 1, dtype=jnp.float32)[:, None, None]
             expected_steps = jnp.sum(halting_probs * step_indices, axis=0)  # (B, S)
 
-            logits_per_step = jnp.stack(step_logits_list, axis=0)  # (L, B, S, V)
-            # Exit-weighted logits for inference/prediction
-            weighted_logits = jnp.sum(
-                halting_probs[..., None].astype(logits_per_step.dtype) * logits_per_step,
-                axis=0,
-            )
-
             aux["halting_probs"] = halting_probs
             aux["halt_lambdas"] = lambdas
-            aux["expected_steps"] = jnp.mean(expected_steps)
+            # Keep the full map so callers can mask padding or select the
+            # current autoregressive tail position. Averaging over padded
+            # positions made the old metric depend on bucket layout.
+            aux["expected_steps"] = expected_steps
             if return_all_steps:
+                logits_per_step = jnp.stack(step_logits_list, axis=0)  # (L, B, S, V)
                 aux["logits_per_step"] = logits_per_step
-            logits = weighted_logits
+                weighted_logits_accum = jnp.sum(
+                    halting_probs[..., None] * logits_per_step.astype(jnp.float32),
+                    axis=0,
+                )
+            if weighted_logits_accum is None:
+                raise RuntimeError("halting produced no weighted logits")
+            logits = weighted_logits_accum.astype(self.compute_dtype)
         else:
             out = self._run_stack(self.coda, z, cos, sin, res_scale=None)
-            logits = self._project_logits(out)
+            logits = self._project_logits(select(out))
 
         return (logits, aux) if return_aux else logits
 
@@ -715,6 +763,7 @@ def halting_loss(
     p_t: jax.Array,
     prior_lambda: float = 0.3,
     kl_weight: float = 0.05,
+    normalizers=None,
 ) -> Tuple[jax.Array, Dict[str, jax.Array]]:
     """Expected cross-entropy across loop exits + KL divergence to truncated geometric prior.
 
@@ -736,7 +785,8 @@ def halting_loss(
     # Per-step cross-entropy: (L, B, S)
     ce_steps = jax.vmap(lambda lg: _token_cross_entropy(lg, targets))(logits_per_step)
     expected_ce = jnp.sum(p_f32 * ce_steps, axis=0)  # (B, S)
-    task_loss = jnp.sum(expected_ce * mask_f32) / jnp.maximum(jnp.sum(mask_f32), 1e-8)
+    task_mass = jnp.sum(mask_f32) if normalizers is None else normalizers[0]
+    task_loss = jnp.sum(expected_ce * mask_f32) / jnp.maximum(task_mass, 1e-8)
 
     # Truncated geometric prior q_t on {0..L-1}, summing strictly to 1
     lam = float(prior_lambda)
@@ -747,7 +797,8 @@ def halting_loss(
     eps = 1e-8
     kl_per_token = jnp.sum(p_f32 * (jnp.log(p_f32 + eps) - jnp.log(q + eps)), axis=0)  # (B, S)
     valid = (mask_f32 > 0.0).astype(jnp.float32)
-    kl_loss = jnp.sum(kl_per_token * valid) / jnp.maximum(jnp.sum(valid), 1e-8)
+    kl_mass = jnp.sum(valid) if normalizers is None else normalizers[1]
+    kl_loss = jnp.sum(kl_per_token * valid) / jnp.maximum(kl_mass, 1e-8)
 
     total_loss = task_loss + float(kl_weight) * kl_loss
     step_idx = jnp.arange(1, L + 1, dtype=jnp.float32)[:, None, None]
@@ -830,6 +881,12 @@ def generate_greedy(
     Accepts either 1D (S,) or 2D (B, S) prompt_ids and returns the same rank.
     """
     ids = jnp.asarray(prompt_ids, dtype=jnp.int32)
+    if ids.ndim not in (1, 2) or not ids.size or max_new_tokens < 0:
+        raise ValueError("Expected non-empty prompts and nonnegative max_new_tokens")
+    if model.use_noise and noise_key is None:
+        if float(temperature) != 0.0:
+            raise ValueError("Provide noise_key for stochastic generation")
+        noise_key = jax.random.key(0)
     squeeze_batch = ids.ndim == 1
     if squeeze_batch:
         ids = ids[None, :]
@@ -855,8 +912,9 @@ def generate_greedy(
             noise_key=key,
             return_aux=True,
             return_all_steps=False,
+            output_positions=jnp.full((seq_buf.shape[0],), pos_idx),
         )
-        return logits[:, pos_idx, :]
+        return logits[:, 0, :]
 
     finished = jnp.zeros((bsz,), dtype=jnp.bool_)
     cur_len = prompt_len
