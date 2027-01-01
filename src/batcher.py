@@ -59,11 +59,17 @@ class SyntheticBatcher:
             prompt_str, answer_str = format_for_training(ex)
             p_ids = self.tok.encode(prompt_str).ids
             a_ids = self.tok.encode(answer_str).ids
+            if len(a_ids) > T:
+                raise ValueError(
+                    f"Answer for {ex.task_id} has {len(a_ids)} tokens, but seq_len={T}. "
+                    "Refusing to silently truncate the supervised answer."
+                )
             full = p_ids + a_ids
             if len(full) > T + 1:
-                # Truncate from the left only if extreme edge case (should never drop answer!)
-                keep_p = max(1, (T + 1) - len(a_ids))
-                p_ids = p_ids[-keep_p:]
+                # Truncate only the left side of the prompt. The answer remains
+                # fully supervised and is never silently cut in the middle.
+                keep_p = max(0, (T + 1) - len(a_ids))
+                p_ids = p_ids[-keep_p:] if keep_p else []
                 full = p_ids + a_ids
             L = min(len(full), T + 1)
             ids_mat[b, :L] = full[:L]
