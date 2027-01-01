@@ -142,9 +142,9 @@ def analytical_flops(
             extra_matmul += L * (2 * d * d)
             extra_elem += L * (3 * d) + core_passes * (2 * d)
         if cfg.use_halting and L > 0:
-            # Halt head linear d -> 1 per step + norm + sigmoid
-            extra_matmul += L * (2 * d)
-            extra_elem += L * (5 * d + 4)
+            # Final exit is mandatory. Only earlier exits predict a hazard.
+            extra_matmul += (L - 1) * (2 * d)
+            extra_elem += (L - 1) * (5 * d + 4) + L * (2 * v + 4)
         if cfg.use_noise and L > 0:
             d_bot = _noise_bot_dim(d)
             # down (2*d*d_bot) + up (2*d_bot*d) per loop step
