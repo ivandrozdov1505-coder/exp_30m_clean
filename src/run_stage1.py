@@ -21,6 +21,8 @@ from configs.stage1_configs import ModelConfig, TrainConfig, build_final_config,
 from src.plots import generate_all_plots
 from src.train import train_one_run
 
+EVAL_PROTOCOL_VERSION = "stage1-v2-strict-injection"
+
 FILTER_MAP = {
     "exp2_input_inj": "use_input_inj",
     "exp3_two_loop": "use_two_loop",
@@ -55,12 +57,14 @@ def _run_train_subprocess(
     n_steps: int,
     log_every: int,
 ) -> dict:
-    """Run training in a fresh subprocess so 100% of GPU VRAM is freed before eval.py."""
+    """Run training in a fresh subprocess so GPU memory is freed before evaluation."""
     done_path = run_dir / "DONE"
     meta_path = run_dir / "train_meta.json"
     if done_path.exists() and (run_dir / "model_last.npz").exists() and meta_path.exists():
-        print(f"[TRAIN] Skipping completed run {cfg_path.stem} seed={seed}", flush=True)
-        return json.loads(meta_path.read_text(encoding="utf-8"))
+        meta = json.loads(meta_path.read_text(encoding="utf-8"))
+        if int(meta.get("step", 0)) >= int(n_steps):
+            print(f"[TRAIN] Skipping completed run {cfg_path.stem} seed={seed}", flush=True)
+            return meta
 
     cmd = [
         sys.executable,
@@ -81,7 +85,7 @@ def _run_train_subprocess(
 def _run_eval(cfg_path: Path, ckpt_path: Path, seed: int, out_csv: Path, tokenizer_path: Path) -> None:
     cmd = [
         sys.executable,
-        str(ROOT_DIR / "eval.py"),
+        str(ROOT_DIR / "eval_v2.py"),
         "--config_json", str(cfg_path),
         "--ckpt", str(ckpt_path),
         "--tokenizer", str(tokenizer_path),
@@ -90,31 +94,54 @@ def _run_eval(cfg_path: Path, ckpt_path: Path, seed: int, out_csv: Path, tokeniz
     ]
     res = subprocess.run(cmd, check=True, cwd=str(ROOT_DIR))
     if res.returncode != 0:
-        raise RuntimeError(f"eval.py failed with code {res.returncode}")
+        raise RuntimeError(f"eval_v2.py failed with code {res.returncode}")
 
 
 def _verify_checksum() -> str:
-    chk = ROOT_DIR / "eval_checksum.sha256"
-    if not chk.exists():
-        raise FileNotFoundError(f"Missing {chk}")
-    res = subprocess.run(
-        ["sha256sum", "-c", str(chk)],
-        capture_output=True,
-        text=True,
-        cwd=str(ROOT_DIR.parent),
+    checks = [(ROOT_DIR / "eval_checksum.sha256", ROOT_DIR / "eval.py"),
+              (ROOT_DIR / "eval_v2_checksum.sha256", ROOT_DIR / "eval_v2.py")]
+    results = []
+    for chk, source in checks:
+        if not chk.exists():
+            raise FileNotFoundError(f"Missing {chk}")
+        fields = chk.read_text(encoding="utf-8").strip().split()
+        if len(fields) < 2:
+            raise RuntimeError(f"Malformed checksum file: {chk}")
+        expected, recorded_path = fields[0], fields[-1]
+        actual = hashlib.sha256(source.read_bytes()).hexdigest()
+        if actual != expected:
+            raise RuntimeError(f"{source.name} checksum FAILED: expected {expected}, got {actual}")
+        results.append(f"{actual}  {recorded_path}: OK")
+    return "\n".join(results)
+
+
+def _eval_marker_current(path: Path, meta: dict) -> bool:
+    if not path.exists():
+        return False
+    try:
+        payload = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return False
+    return (
+        payload.get("protocol") == EVAL_PROTOCOL_VERSION
+        and int(payload.get("step", -1)) == int(meta.get("step", -2))
     )
-    if res.returncode != 0:
-        # Also try relative to ROOT_DIR in case checksum was generated there
-        res2 = subprocess.run(
-            ["sha256sum", "-c", str(chk)],
-            capture_output=True,
-            text=True,
-            cwd=str(ROOT_DIR),
-        )
-        if res2.returncode != 0:
-            raise RuntimeError(f"eval.py checksum FAILED:\n{res.stdout}\n{res.stderr}\n{res2.stdout}\n{res2.stderr}")
-        return res2.stdout.strip()
-    return res.stdout.strip()
+
+
+def _write_eval_marker(path: Path, meta: dict) -> None:
+    path.write_text(
+        json.dumps(
+            {
+                "protocol": EVAL_PROTOCOL_VERSION,
+                "step": int(meta.get("step", 0)),
+                "eval_seed": 999001,
+                "per_type_id": 40,
+                "per_type_ood": 40,
+            },
+            indent=2,
+        ),
+        encoding="utf-8",
+    )
 
 
 def _select_winners(screening_csv: Path, min_delta_pp: float = 1.0, max_q4_drop_pp: float = 5.0) -> List[str]:
@@ -195,13 +222,15 @@ def main() -> None:
     tok_path = ROOT_DIR / "data" / "tokenizer_16384.json"
     results_dir = ROOT_DIR / "results"
     results_dir.mkdir(parents=True, exist_ok=True)
-    screening_csv = results_dir / "screening_s42.csv"
-    final_csv = results_dir / "metrics_final_3seeds.csv"
+    # Keep historical Stage 1 CSVs untouched because the v2 evaluator changes
+    # the meaning of injection_resist and adds protocol metadata.
+    screening_csv = results_dir / "screening_s42_v2.csv"
+    final_csv = results_dir / "metrics_final_3seeds_v2.csv"
     ckpts_dir = ROOT_DIR / "checkpoints"
     cfgs_dir = ROOT_DIR / "configs" / "runtime"
     cfgs_dir.mkdir(parents=True, exist_ok=True)
 
-    # Verify frozen eval.py checksum before starting!
+    # Verify both the historical evaluator and the active v2 evaluator.
     chk_out = _verify_checksum()
     _log(f"[STAGE1/CHECKSUM/-] [OK] {chk_out}")
 
@@ -229,9 +258,9 @@ def main() -> None:
             t0 = time.perf_counter()
             meta = _run_train_subprocess(cfg_path, train_json_path, 42, run_dir, tok_path, tcfg.n_steps, args.log_every)
             _log(f"[PHASE1A/{name}/s42] [TRAIN_DONE] loss={meta['final_loss']:.4f} tok={meta['tokens_seen']} dt={meta['elapsed_s']:.1f}s")
-            if not eval_done.exists():
+            if not _eval_marker_current(eval_done, meta):
                 _run_eval(cfg_path, run_dir / "model_last.npz", seed=42, out_csv=screening_csv, tokenizer_path=tok_path)
-                eval_done.write_text("OK\n", encoding="utf-8")
+                _write_eval_marker(eval_done, meta)
                 _log(f"[PHASE1A/{name}/s42] [EVAL_DONE] total_wall={time.perf_counter()-t0:.1f}s")
 
     # ---------------- Filter Gate & Phase 1B ----------------
@@ -266,9 +295,9 @@ def main() -> None:
                 eval_done = run_dir / "EVAL_1B_DONE"
                 meta = _run_train_subprocess(cfg_path, train_json_path, seed, run_dir, tok_path, tcfg.n_steps, args.log_every)
                 _log(f"[PHASE1B/{name}/s{seed}] [TRAIN_DONE] loss={meta['final_loss']:.4f} dt={meta['elapsed_s']:.1f}s")
-                if not eval_done.exists():
+                if not _eval_marker_current(eval_done, meta):
                     _run_eval(cfg_path, run_dir / "model_last.npz", seed=seed, out_csv=final_csv, tokenizer_path=tok_path)
-                    eval_done.write_text("OK\n", encoding="utf-8")
+                    _write_eval_marker(eval_done, meta)
 
         # Run Exp Final on all 3 seeds (42, 137, 2026)
         for seed in (42, 137, 2026):
@@ -277,9 +306,9 @@ def main() -> None:
             eval_done = run_dir / "EVAL_1B_DONE"
             meta = _run_train_subprocess(final_cfg_path, train_json_path, seed, run_dir, tok_path, tcfg.n_steps, args.log_every)
             _log(f"[PHASE1B/exp_final/s{seed}] [TRAIN_DONE] loss={meta['final_loss']:.4f} dt={meta['elapsed_s']:.1f}s")
-            if not eval_done.exists():
+            if not _eval_marker_current(eval_done, meta):
                 _run_eval(final_cfg_path, run_dir / "model_last.npz", seed=seed, out_csv=final_csv, tokenizer_path=tok_path)
-                eval_done.write_text("OK\n", encoding="utf-8")
+                _write_eval_marker(eval_done, meta)
 
         # Plots & final checksum check
         generate_all_plots(screening_csv, final_csv, results_dir / "plots")
